@@ -69,17 +69,44 @@ const nodeRequestToHeaders = (nodeRequest: IncomingMessage): Record<string, Arra
   return headers;
 };
 
+// node frames the body itself: by a given content-length, else chunked (http/1.1). It sends the framing headers of the
+// handler unchanged though: a transfer-encoding next to a content-length (both get sent, the body chunked), several
+// content-lengths or an invalid one would let a proxy and the client disagree about where the response ends (request
+// smuggling, RFC 9112 6.1 and 6.3). A transfer-encoding gets dropped (node chunks without a content-length, http/2
+// forbids it), a content-length kept only as a single decimal number (RFC 9110 8.6), else node chunks the body
+const contentLengthPattern = /^\d+$/;
+
 const headersToNodeHeaders = (headers: Headers): OutgoingHttpHeaders => {
   // without a prototype: a header named '__proto__' is a header like any other
   const nodeHeaders: Record<string, string | Array<string>> = Object.create(null);
 
+  // of every name in any case (e.g. 'Content-Length' next to 'content-length'): sent once at most
+  const contentLengths: Array<string> = [];
+
   for (const name of Object.keys(headers)) {
     const values = headers[name];
+    const lowerName = name.toLowerCase();
+
+    if (lowerName === 'transfer-encoding') {
+      continue;
+    }
+
+    if (lowerName === 'content-length') {
+      // oxlint-disable-next-line functional/immutable-data
+      contentLengths.push(...values);
+
+      continue;
+    }
 
     // a single string value avoids cloning an array (and iterating it inside node's writeHead);
     // multiple values stay as a fresh array so node sends every value as its own header line (RFC 6265 3)
     // oxlint-disable-next-line functional/immutable-data
     nodeHeaders[name] = Array.isArray(values) && values.length === 1 ? values[0] : [...values];
+  }
+
+  if (contentLengths.length === 1 && contentLengthPattern.test(contentLengths[0])) {
+    // oxlint-disable-next-line functional/immutable-data
+    nodeHeaders['content-length'] = contentLengths[0];
   }
 
   return nodeHeaders;

@@ -13,7 +13,7 @@ import { describe, expect, test, vi } from 'vitest';
 import { useFunctionMock } from '@chubbyts/chubbyts-function-mock/dist/function-mock';
 import type { ObjectMocks } from '@chubbyts/chubbyts-function-mock/dist/object-mock';
 import { useObjectMock } from '@chubbyts/chubbyts-function-mock/dist/object-mock';
-import type { Body, Response, Uri } from '@chubbyts/chubbyts-http-types/message';
+import type { Body, Headers, Response, Uri } from '@chubbyts/chubbyts-http-types/message';
 import type { ServerRequestFactory, UriFactory } from '@chubbyts/chubbyts-http-types/message-factory';
 import type { RequestHelpers } from '@chubbyts/chubbyts-http-types/message-helper';
 import { createServerRequestFactory, createUriFactory } from '@chubbyts/chubbyts-http/message-factory';
@@ -85,6 +85,26 @@ const createStreamNodeResponse = (writeHead: ServerResponse['writeHead'], slow =
 
   return { nodeResponse: Object.assign(nodeResponse, { writeHead }) as unknown as ServerResponse, chunks, closed };
 };
+
+// the headers given to writeHead (node frames the body by them, see headersToNodeHeaders), as a plain object
+const nodeHeadersOf = async (headers: Headers): Promise<OutgoingHttpHeaders> => {
+  const writeHead = vi.fn((_statusCode: number, _reasonPhrase: string, _headers: OutgoingHttpHeaders) => undefined);
+
+  const { nodeResponse, closed } = createStreamNodeResponse(writeHead as unknown as ServerResponse['writeHead']);
+
+  createResponseToNodeResponseEmitter()(createResponse({ headers }), nodeResponse);
+
+  await closed;
+
+  return { ...writeHead.mock.calls[0][2] };
+};
+
+// the framing header lines of a raw http/1.1 response, as sent
+const framingOf = (raw: string) =>
+  raw
+    .split('\r\n\r\n')[0]
+    .split('\r\n')
+    .filter((line) => /^(content-length|transfer-encoding):/i.test(line));
 
 const uri: Uri = {
   scheme: 'https',
@@ -2097,6 +2117,88 @@ describe('node', () => {
         enumerable: true,
         writable: true,
         configurable: true,
+      });
+    });
+
+    describe('with framing headers', () => {
+      // what a proxy and the client get: a single framing (before: both headers, the body chunked)
+      test('sent by node: a single framing', async () => {
+        const emitter = createResponseToNodeResponseEmitter();
+
+        const server = createServer((req, res) => {
+          emitter(
+            createResponse({
+              headers:
+                req.url === '/content-length'
+                  ? { 'content-length': ['9'], 'transfer-encoding': ['chunked'] }
+                  : { 'content-length': ['9', '10'], 'transfer-encoding': ['gzip'] },
+              body: Readable.from([Buffer.from('some body')], { objectMode: false }),
+            }),
+            res,
+          );
+        });
+
+        await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+
+        try {
+          const { port } = server.address() as AddressInfo;
+
+          const request = (path: string) =>
+            new Promise<string>((resolve, reject) => {
+              const socket = connect(port, '127.0.0.1', () => {
+                socket.end(`GET ${path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n`);
+              });
+              const received: Array<Buffer> = [];
+              socket.on('data', (chunk: Buffer) => received.push(chunk));
+              socket.on('end', () => resolve(Buffer.concat(received).toString()));
+              socket.on('error', reject);
+            });
+
+          const byContentLength = await request('/content-length');
+
+          expect(framingOf(byContentLength)).toEqual(['content-length: 9']);
+          expect(byContentLength.endsWith('\r\n\r\nsome body')).toBe(true);
+
+          const chunked = await request('/chunked');
+
+          expect(framingOf(chunked)).toEqual(['Transfer-Encoding: chunked']);
+          expect(chunked.endsWith('\r\n\r\n9\r\nsome body\r\n0\r\n\r\n')).toBe(true);
+        } finally {
+          await new Promise<void>((resolve) => server.close(() => resolve()));
+        }
+      });
+
+      test('a content-length next to a transfer-encoding: the transfer-encoding dropped', async () => {
+        expect(
+          await nodeHeadersOf({
+            'x-custom': ['value'],
+            'content-length': ['4'],
+            'transfer-encoding': ['chunked'],
+          }),
+        ).toEqual({ 'x-custom': 'value', 'content-length': '4' });
+      });
+
+      test('a transfer-encoding (in any case): dropped', async () => {
+        expect(await nodeHeadersOf({ 'transfer-encoding': ['chunked'] })).toEqual({});
+        expect(await nodeHeadersOf({ 'Transfer-Encoding': ['gzip', 'chunked'] })).toEqual({});
+      });
+
+      test('a single decimal content-length (in any case): kept', async () => {
+        expect(await nodeHeadersOf({ 'content-length': ['0'] })).toEqual({ 'content-length': '0' });
+        expect(await nodeHeadersOf({ 'Content-Length': ['1234'] })).toEqual({ 'content-length': '1234' });
+      });
+
+      test('an invalid content-length: dropped', async () => {
+        for (const value of ['', 'abc', '-1', '+4', '4.0', '0x10', ' 4', '4 ', 'a4', '4a', '4, 4']) {
+          expect(await nodeHeadersOf({ 'content-length': [value] }), value).toEqual({});
+        }
+      });
+
+      test('several content-lengths (also in different cases, the same values): dropped', async () => {
+        expect(await nodeHeadersOf({ 'content-length': ['4', '5'] })).toEqual({});
+        expect(await nodeHeadersOf({ 'content-length': ['4', '4'] })).toEqual({});
+        expect(await nodeHeadersOf({ 'Content-Length': ['4'], 'content-length': ['4'] })).toEqual({});
+        expect(await nodeHeadersOf({ 'content-length': [] })).toEqual({});
       });
     });
 

@@ -37,7 +37,7 @@ injected `UriFactory`, `ServerRequestFactory` and `RequestHelpers` (or `ServerRe
 Through [NPM](https://www.npmjs.com) as [@chubbyts/chubbyts-http-node][1].
 
 ```sh
-npm i @chubbyts/chubbyts-http-node@^1.2.1
+npm i @chubbyts/chubbyts-http-node@^1.2.2
 ```
 
 ## Usage
@@ -144,6 +144,11 @@ pending. Any other `AsyncIterable` can only be stopped once its pending chunk ar
 
 An already destroyed (e.g. errored) node stream body lets the emitter throw before anything has been written, so the
 caller is still able to respond with an error (sending it would destroy the connection).
+
+Node frames the body itself: by the `content-length` of the response, else chunked. A `transfer-encoding` of the
+response gets dropped, a `content-length` gets sent only as a single decimal number (in any case of its name), else it
+gets dropped as well: conflicting framing headers (e.g. both of them, which node would send unchanged) would let a proxy
+and the client disagree about where the response ends (request smuggling, RFC 9112 6.1 and 6.3).
 
 ### Limits and timeouts
 
